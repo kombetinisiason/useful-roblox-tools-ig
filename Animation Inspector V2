@@ -1,0 +1,1898 @@
+--[[
+    Animation Inspector V2 (Square UI / Fit Fixes) - LocalScript
+    Put this in StarterPlayer > StarterPlayerScripts
+
+    Features:
+    - RightShift toggles the window
+    - Draggable UI
+    - Current / History tabs
+    - Copyable animation IDs using TextBoxes
+    - Duplicate spam protection
+    - Pause, Clear, Export
+    - Watch modes: Me, Players, NPCs, All
+    - Optional CollectionService tag filter, like Killer or Survivor
+    - Square/basic UI style
+    - Shorter wrapped export format so text fits better
+    - Settings panel with default Roblox animation toggle
+    - Priority dropdown filter: All, Core, Idle, Movement, Action, Action2, Action3, Action4
+    - About panel so teammates know what this thing does without summoning confusion
+    - Per-animation Use As dropdown for quick local Animate script previewing
+    - Square ViewportFrame preview for logged animations
+    - Full-body viewport camera with auto/manual rotation
+    - Performance-safe logging redraw throttle
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TextService = game:GetService("TextService")
+local CollectionService = game:GetService("CollectionService")
+local Workspace = game:GetService("Workspace")
+
+local localPlayer = Players.LocalPlayer
+local playerGui = localPlayer:WaitForChild("PlayerGui")
+
+local MAX_HISTORY = 100
+local MAX_VISIBLE_HISTORY_ROWS = 45
+local MAX_VISIBLE_CURRENT_ROWS = 60
+local DUPLICATE_WINDOW = 2.00
+local HISTORY_REDRAW_RATE = 0.18
+local CURRENT_REFRESH_RATE = 0.35
+local CLEANUP_REFRESH_RATE = 3.00
+local STATUS_REFRESH_RATE = 0.50
+
+local watchModes = { "Me", "Players", "NPCs", "All" }
+local watchModeIndex = 1
+local currentTab = "History"
+local paused = false
+local showDefaultRobloxAnimations = true
+local priorityFilter = "All"
+local useAsDropdownKey = nil
+local previewEntry = nil
+local previewAutoRotate = false
+local previewCameraRotation = 0
+local previewCameraTarget = Vector3.new(0, 2.5, 0)
+local previewCameraDistance = 8
+local previewManualDragging = false
+local previewDragStartX = 0
+local previewDragStartRotation = 0
+local lastCurrentRefresh = 0
+local lastCleanupRefresh = 0
+local lastHistoryRedraw = 0
+local lastStatusRefresh = 0
+local historyDirty = false
+local currentDirty = false
+local statusDirty = false
+
+local history = {}
+local watchedAnimators = {}
+local lastPlayedByKey = {}
+local originalAnimateAnimationIds = {}
+
+local redraw
+
+local COLORS = {
+    Main = Color3.fromRGB(22, 22, 22),
+    Panel = Color3.fromRGB(28, 28, 28),
+    PanelDark = Color3.fromRGB(15, 15, 15),
+    Title = Color3.fromRGB(30, 30, 30),
+    Button = Color3.fromRGB(48, 48, 48),
+    ButtonActive = Color3.fromRGB(72, 72, 72),
+    Border = Color3.fromRGB(95, 95, 95),
+    Text = Color3.fromRGB(240, 240, 240),
+    TextDim = Color3.fromRGB(185, 185, 185),
+    Path = Color3.fromRGB(150, 150, 150),
+    Box = Color3.fromRGB(8, 8, 8),
+}
+
+local PRIORITY_OPTIONS = { "All", "Core", "Idle", "Movement", "Action", "Action2", "Action3", "Action4" }
+
+local USE_AS_OPTIONS = {
+    "Idle",
+    "Walk",
+    "Run",
+    "Jump",
+    "Fall",
+    "Climb",
+    "Swim",
+    "SwimIdle",
+    "Sit",
+    "ToolNone",
+}
+
+local ANIMATE_SLOT_FOLDERS = {
+    Idle = { "idle" },
+    Walk = { "walk" },
+    Run = { "run" },
+    Jump = { "jump" },
+    Fall = { "fall" },
+    Climb = { "climb" },
+    Swim = { "swim" },
+    SwimIdle = { "swimidle" },
+    Sit = { "sit" },
+    ToolNone = { "toolnone" },
+}
+
+-- Known official Roblox default R6/R15 animation IDs.
+-- This uses IDs instead of animation names so custom WalkAnim/RunAnim tracks do not get hidden by mistake.
+local ROBLOX_DEFAULT_ANIMATION_IDS = {
+    -- R6 movement
+    ["180435571"] = true,
+    ["180435792"] = true,
+    ["180426354"] = true,
+    ["125750702"] = true,
+    ["180436334"] = true,
+    ["180436148"] = true,
+    ["178130996"] = true,
+
+    -- R6 tool / emotes
+    ["182393478"] = true,
+    ["129967390"] = true,
+    ["129967478"] = true,
+    ["128777973"] = true,
+    ["128853357"] = true,
+    ["182435998"] = true,
+    ["182491037"] = true,
+    ["182491065"] = true,
+    ["182436842"] = true,
+    ["182491248"] = true,
+    ["182491277"] = true,
+    ["182436935"] = true,
+    ["182491368"] = true,
+    ["182491423"] = true,
+    ["129423131"] = true,
+    ["129423030"] = true,
+
+    -- R15 movement
+    ["507766666"] = true,
+    ["507766951"] = true,
+    ["507766388"] = true,
+    ["507777826"] = true,
+    ["507767714"] = true,
+    ["507765000"] = true,
+    ["507767968"] = true,
+    ["507765644"] = true,
+    ["507784897"] = true,
+    ["507785072"] = true,
+    ["2506281703"] = true,
+
+    -- R15 tool / emotes
+    ["507768375"] = true,
+    ["522635514"] = true,
+    ["522638767"] = true,
+    ["507770239"] = true,
+    ["507770453"] = true,
+    ["507771019"] = true,
+    ["507771955"] = true,
+    ["507772104"] = true,
+    ["507776043"] = true,
+    ["507776720"] = true,
+    ["507776879"] = true,
+    ["507777268"] = true,
+    ["507777451"] = true,
+    ["507777623"] = true,
+    ["507770818"] = true,
+    ["507770677"] = true,
+}
+
+local function make(instanceType, props)
+    local inst = Instance.new(instanceType)
+    for prop, value in pairs(props or {}) do
+        inst[prop] = value
+    end
+    return inst
+end
+
+local function makeStroke(parent, color)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = color or COLORS.Border
+    stroke.Thickness = 1
+    stroke.Parent = parent
+    return stroke
+end
+
+local function makeButton(parent, text, size, pos)
+    local button = make("TextButton", {
+        Parent = parent,
+        Size = size,
+        Position = pos,
+        BackgroundColor3 = COLORS.Button,
+        BorderSizePixel = 1,
+        BorderColor3 = COLORS.Border,
+        Text = text,
+        TextColor3 = COLORS.Text,
+        TextSize = 14,
+        Font = Enum.Font.SourceSansBold,
+        AutoButtonColor = true,
+    })
+    return button
+end
+
+local function makeLabel(parent, text, size, pos, textSize, bold)
+    return make("TextLabel", {
+        Parent = parent,
+        Size = size,
+        Position = pos,
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = COLORS.Text,
+        TextSize = textSize or 14,
+        Font = bold and Enum.Font.SourceSansBold or Enum.Font.SourceSans,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextWrapped = true,
+    })
+end
+
+local function makeCopyBox(parent, text, size, pos)
+    local box = make("TextBox", {
+        Parent = parent,
+        Size = size,
+        Position = pos,
+        BackgroundColor3 = COLORS.Box,
+        BorderSizePixel = 1,
+        BorderColor3 = COLORS.Border,
+        Text = text or "",
+        TextColor3 = COLORS.Text,
+        TextSize = 13,
+        Font = Enum.Font.Code,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ClearTextOnFocus = false,
+        TextEditable = true,
+        MultiLine = false,
+    })
+    return box
+end
+
+local function lower(value)
+    return string.lower(tostring(value or ""))
+end
+
+local function numberFromAssetId(assetId)
+    local id = tostring(assetId or "")
+    return id:match("(%d+)$") or id:match("(%d+)") or ""
+end
+
+local function priorityName(value)
+    local str = tostring(value or "")
+    return str:match("%.([^%.]+)$") or str
+end
+
+local function isRobloxDefaultAnimation(animationId)
+    local numericId = numberFromAssetId(animationId)
+    return numericId ~= "" and ROBLOX_DEFAULT_ANIMATION_IDS[numericId] == true
+end
+
+local function formatLength(value)
+    value = tonumber(value) or 0
+    if value <= 0 then
+        return "?"
+    end
+    return string.format("%.2fs", value)
+end
+
+local function getModelFromAnimator(animator)
+    if not animator then
+        return nil
+    end
+    return animator:FindFirstAncestorOfClass("Model")
+end
+
+local function getHumanoid(model)
+    if not model then
+        return nil
+    end
+    return model:FindFirstChildOfClass("Humanoid")
+end
+
+local function getPlayerFromCharacter(model)
+    if not model then
+        return nil
+    end
+    return Players:GetPlayerFromCharacter(model)
+end
+
+local function isModelAllowed(model)
+    if not model or not getHumanoid(model) then
+        return false
+    end
+
+    local tagFilterText = _G.AnimationInspectorV2_TagFilterText or ""
+    tagFilterText = string.gsub(tagFilterText, "^%s*(.-)%s*$", "%1")
+
+    if tagFilterText ~= "" and not CollectionService:HasTag(model, tagFilterText) then
+        return false
+    end
+
+    local mode = watchModes[watchModeIndex]
+    local owner = getPlayerFromCharacter(model)
+
+    if mode == "Me" then
+        return model == localPlayer.Character
+    elseif mode == "Players" then
+        return owner ~= nil
+    elseif mode == "NPCs" then
+        return owner == nil
+    elseif mode == "All" then
+        return true
+    end
+
+    return false
+end
+
+local function safeTrackInfo(track)
+    local animationName = "Unknown Animation"
+    local animationId = "UnknownId"
+    local trackName = "Unknown Track"
+    local priority = "Unknown"
+    local looped = "?"
+    local length = "?"
+    local speed = "?"
+    local timePosition = "?"
+    local weight = "?"
+
+    pcall(function()
+        trackName = track.Name ~= "" and track.Name or "Unnamed Track"
+        priority = priorityName(track.Priority)
+        looped = tostring(track.Looped)
+        length = formatLength(track.Length)
+        speed = string.format("%.2f", track.Speed)
+        timePosition = string.format("%.2f", track.TimePosition)
+        weight = string.format("%.2f", track.WeightCurrent)
+
+        if track.Animation then
+            animationId = track.Animation.AnimationId ~= "" and track.Animation.AnimationId or "UnknownId"
+            animationName = track.Animation.Name ~= "" and track.Animation.Name or animationName
+        end
+    end)
+
+    return {
+        animationName = animationName,
+        animationId = animationId,
+        numericId = numberFromAssetId(animationId),
+        isRobloxDefault = isRobloxDefaultAnimation(animationId),
+        trackName = trackName,
+        priority = priority,
+        looped = looped,
+        length = length,
+        speed = speed,
+        timePosition = timePosition,
+        weight = weight,
+    }
+end
+
+local gui = make("ScreenGui", {
+    Name = "AnimationInspectorV2",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = false,
+    Parent = playerGui,
+})
+
+local main = make("Frame", {
+    Name = "Main",
+    Parent = gui,
+    Size = UDim2.fromOffset(600, 470),
+    Position = UDim2.fromOffset(18, 90),
+    BackgroundColor3 = COLORS.Main,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+})
+
+local titleBar = make("Frame", {
+    Name = "TitleBar",
+    Parent = main,
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundColor3 = COLORS.Title,
+    BorderSizePixel = 0,
+})
+makeStroke(titleBar)
+
+makeLabel(titleBar, "Animation Inspector V2", UDim2.new(1, -260, 1, 0), UDim2.fromOffset(8, 0), 16, true)
+local settingsButton = makeButton(titleBar, "Settings", UDim2.fromOffset(82, 24), UDim2.new(1, -224, 0, 5))
+local aboutButton = makeButton(titleBar, "About", UDim2.fromOffset(62, 24), UDim2.new(1, -136, 0, 5))
+local hintLabel = makeLabel(titleBar, "RShift", UDim2.fromOffset(52, 20), UDim2.new(1, -66, 0, 7), 12, false)
+hintLabel.TextColor3 = COLORS.TextDim
+
+local controls = make("Frame", {
+    Name = "Controls",
+    Parent = main,
+    Size = UDim2.new(1, -16, 0, 78),
+    Position = UDim2.fromOffset(8, 42),
+    BackgroundTransparency = 1,
+})
+
+local historyTabButton = makeButton(controls, "History", UDim2.fromOffset(75, 24), UDim2.fromOffset(0, 0))
+local currentTabButton = makeButton(controls, "Current", UDim2.fromOffset(75, 24), UDim2.fromOffset(80, 0))
+local pauseButton = makeButton(controls, "Pause", UDim2.fromOffset(70, 24), UDim2.fromOffset(160, 0))
+local clearButton = makeButton(controls, "Clear", UDim2.fromOffset(65, 24), UDim2.fromOffset(235, 0))
+local exportButton = makeButton(controls, "Export", UDim2.fromOffset(65, 24), UDim2.fromOffset(305, 0))
+local watchButton = makeButton(controls, "Watch: Me", UDim2.fromOffset(105, 24), UDim2.fromOffset(375, 0))
+local rescanButton = makeButton(controls, "Rescan", UDim2.fromOffset(70, 24), UDim2.fromOffset(485, 0))
+
+makeLabel(controls, "Search:", UDim2.fromOffset(48, 22), UDim2.fromOffset(0, 42), 13, true)
+local searchBox = makeCopyBox(controls, "", UDim2.fromOffset(250, 22), UDim2.fromOffset(52, 42))
+searchBox.PlaceholderText = "name, id, target..."
+
+makeLabel(controls, "Tag:", UDim2.fromOffset(32, 22), UDim2.fromOffset(316, 42), 13, true)
+local tagBox = makeCopyBox(controls, "", UDim2.fromOffset(115, 22), UDim2.fromOffset(348, 42))
+tagBox.PlaceholderText = "Killer"
+
+local statusLabel = makeLabel(controls, "0 watched", UDim2.fromOffset(88, 22), UDim2.fromOffset(473, 42), 13, false)
+statusLabel.TextColor3 = COLORS.TextDim
+
+local list = make("ScrollingFrame", {
+    Name = "List",
+    Parent = main,
+    Size = UDim2.new(1, -16, 1, -132),
+    Position = UDim2.fromOffset(8, 126),
+    BackgroundColor3 = COLORS.PanelDark,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ScrollBarThickness = 8,
+    CanvasSize = UDim2.fromOffset(0, 0),
+})
+
+local layout = make("UIListLayout", {
+    Parent = list,
+    SortOrder = Enum.SortOrder.LayoutOrder,
+    Padding = UDim.new(0, 6),
+})
+
+make("UIPadding", {
+    Parent = list,
+    PaddingTop = UDim.new(0, 6),
+    PaddingLeft = UDim.new(0, 6),
+    PaddingRight = UDim.new(0, 6),
+    PaddingBottom = UDim.new(0, 6),
+})
+
+local exportPanel = make("Frame", {
+    Name = "ExportPanel",
+    Parent = main,
+    Visible = false,
+    Size = UDim2.new(1, -36, 1, -62),
+    Position = UDim2.fromOffset(18, 44),
+    BackgroundColor3 = COLORS.Panel,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ZIndex = 20,
+})
+
+local exportHeader = makeLabel(exportPanel, "Exported animation list - click the box, Ctrl+A, Ctrl+C", UDim2.new(1, -58, 0, 26), UDim2.fromOffset(8, 5), 14, true)
+exportHeader.ZIndex = 21
+
+local closeExportButton = makeButton(exportPanel, "X", UDim2.fromOffset(28, 24), UDim2.new(1, -36, 0, 5))
+closeExportButton.ZIndex = 21
+
+local exportScroll = make("ScrollingFrame", {
+    Parent = exportPanel,
+    Size = UDim2.new(1, -16, 1, -40),
+    Position = UDim2.fromOffset(8, 32),
+    BackgroundColor3 = COLORS.Box,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ScrollBarThickness = 8,
+    CanvasSize = UDim2.fromOffset(0, 0),
+    ZIndex = 21,
+})
+
+local exportText = make("TextBox", {
+    Parent = exportScroll,
+    Size = UDim2.new(1, -8, 1, -8),
+    Position = UDim2.fromOffset(4, 4),
+    BackgroundTransparency = 1,
+    ClearTextOnFocus = false,
+    TextEditable = true,
+    MultiLine = true,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Font = Enum.Font.Code,
+    TextSize = 13,
+    TextColor3 = COLORS.Text,
+    Text = "",
+    ZIndex = 22,
+})
+
+
+local settingsPanel = make("Frame", {
+    Name = "SettingsPanel",
+    Parent = main,
+    Visible = false,
+    Size = UDim2.fromOffset(390, 245),
+    Position = UDim2.fromOffset(105, 90),
+    BackgroundColor3 = COLORS.Panel,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ZIndex = 30,
+})
+
+local settingsTitle = makeLabel(settingsPanel, "Settings", UDim2.new(1, -46, 0, 28), UDim2.fromOffset(8, 4), 15, true)
+settingsTitle.ZIndex = 31
+
+local closeSettingsButton = makeButton(settingsPanel, "X", UDim2.fromOffset(28, 24), UDim2.new(1, -36, 0, 5))
+closeSettingsButton.ZIndex = 31
+
+local defaultAnimLabel = makeLabel(settingsPanel, "Roblox default R6/R15 animations", UDim2.new(1, -20, 0, 22), UDim2.fromOffset(10, 42), 13, true)
+defaultAnimLabel.ZIndex = 31
+
+local defaultAnimToggleButton = makeButton(settingsPanel, "Default R6/R15: ON", UDim2.fromOffset(170, 26), UDim2.fromOffset(10, 66))
+defaultAnimToggleButton.ZIndex = 31
+
+local defaultHelp = makeLabel(settingsPanel, "OFF hides official Roblox default idle/walk/run/jump/etc IDs. Custom IDs still show.", UDim2.new(1, -20, 0, 36), UDim2.fromOffset(10, 96), 12, false)
+defaultHelp.TextColor3 = COLORS.TextDim
+defaultHelp.ZIndex = 31
+
+local priorityLabel = makeLabel(settingsPanel, "Priority filter", UDim2.new(1, -20, 0, 22), UDim2.fromOffset(10, 139), 13, true)
+priorityLabel.ZIndex = 31
+
+local priorityDropdownButton = makeButton(settingsPanel, "Priority: All", UDim2.fromOffset(170, 26), UDim2.fromOffset(10, 163))
+priorityDropdownButton.ZIndex = 31
+
+local priorityDropdown = make("Frame", {
+    Parent = settingsPanel,
+    Visible = false,
+    Size = UDim2.fromOffset(170, 26 * #PRIORITY_OPTIONS),
+    Position = UDim2.fromOffset(190, 122),
+    BackgroundColor3 = COLORS.PanelDark,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ZIndex = 35,
+})
+
+local priorityHelp = makeLabel(settingsPanel, "Filters History, Current, and Export. Because apparently animation priorities needed paperwork.", UDim2.new(1, -20, 0, 34), UDim2.fromOffset(10, 198), 12, false)
+priorityHelp.TextColor3 = COLORS.TextDim
+priorityHelp.ZIndex = 31
+
+local function updateSettingsControls()
+    defaultAnimToggleButton.Text = showDefaultRobloxAnimations and "Default R6/R15: ON" or "Default R6/R15: OFF"
+    priorityDropdownButton.Text = "Priority: " .. priorityFilter
+end
+
+for index, priorityOption in ipairs(PRIORITY_OPTIONS) do
+    local optionButton = makeButton(priorityDropdown, priorityOption, UDim2.new(1, 0, 0, 26), UDim2.fromOffset(0, (index - 1) * 26))
+    optionButton.ZIndex = 36
+    optionButton.MouseButton1Click:Connect(function()
+        priorityFilter = priorityOption
+        priorityDropdown.Visible = false
+        updateSettingsControls()
+        redraw()
+    end)
+end
+
+
+local aboutPanel = make("Frame", {
+    Name = "AboutPanel",
+    Parent = main,
+    Visible = false,
+    Size = UDim2.fromOffset(430, 310),
+    Position = UDim2.fromOffset(85, 72),
+    BackgroundColor3 = COLORS.Panel,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ZIndex = 40,
+})
+
+local aboutTitle = makeLabel(aboutPanel, "About Animation Inspector", UDim2.new(1, -46, 0, 28), UDim2.fromOffset(8, 4), 15, true)
+aboutTitle.ZIndex = 41
+
+local closeAboutButton = makeButton(aboutPanel, "X", UDim2.fromOffset(28, 24), UDim2.new(1, -36, 0, 5))
+closeAboutButton.ZIndex = 41
+
+local aboutScroll = make("ScrollingFrame", {
+    Parent = aboutPanel,
+    Size = UDim2.new(1, -18, 1, -44),
+    Position = UDim2.fromOffset(9, 35),
+    BackgroundColor3 = COLORS.Box,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ScrollBarThickness = 8,
+    CanvasSize = UDim2.fromOffset(0, 0),
+    ZIndex = 41,
+})
+
+local ABOUT_TEXT = [[Animation Inspector V2
+
+Purpose:
+Logs animation tracks that play on characters/NPCs while testing.
+Use it to find animation IDs, check priorities, and see what is currently playing.
+
+Main controls:
+- RightShift: show/hide the window
+- History: animations that played recently
+- Current: animations playing right now
+- Pause: stops adding new history entries
+- Clear: clears history
+- Export: gives a copyable text dump
+- Watch: Me / Players / NPCs / All
+- Tag: only watches models with that CollectionService tag.
+
+Settings:
+- Default R6/R15 ON shows Roblox default animations.
+- Default R6/R15 OFF hides official default Roblox idle/walk/run/jump/etc IDs.
+- Priority filter shows only Core, Idle, Movement, Action, Action2, Action3, or Action4.
+
+Copying IDs:
+Click an ID box, press Ctrl+A, then Ctrl+C.
+Roblox does not let LocalScripts copy directly to your clipboard, because apparently we are not allowed to have nice things.
+
+Use As preview:
+Click the square arrow beside an animation row, then choose Use as Walk, Idle, Jump, etc.
+This changes your local character Animate script only, so you can test what the selected animation looks like before copying the ID.
+Use Reset Preview to restore the original local Animate IDs.
+
+Viewport preview:
+Click the square play button beside a logged animation to open a square ViewportFrame preview.
+It clones the matching character/NPC when possible, so R6 logs preview on an R6 rig and R15 logs preview on an R15 rig.
+Use Replay to restart the preview.
+Use Auto Rotate to spin the preview rig.
+Drag inside the viewport to manually rotate it.
+Use Reset View to face the rig forward again.
+Private/unowned animations may fail because Roblox enjoys paperwork.
+
+You can spoof these animations by using Private Asset Downloader, just search it up on Github :D
+
+You can follow me on Roblox: Bakabondo, if u want to support me :> ]]
+
+local aboutTextLabel = make("TextLabel", {
+    Parent = aboutScroll,
+    Size = UDim2.fromOffset(390, 1),
+    Position = UDim2.fromOffset(6, 6),
+    BackgroundTransparency = 1,
+    Text = ABOUT_TEXT,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Font = Enum.Font.Code,
+    TextSize = 13,
+    TextColor3 = COLORS.Text,
+    ZIndex = 42,
+})
+
+
+local previewPanel = make("Frame", {
+    Name = "AnimationPreviewPanel",
+    Parent = main,
+    Visible = false,
+    Size = UDim2.fromOffset(316, 416),
+    Position = UDim2.fromOffset(142, 40),
+    BackgroundColor3 = COLORS.Panel,
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    ZIndex = 50,
+})
+
+local previewTitle = makeLabel(previewPanel, "Animation Preview", UDim2.new(1, -46, 0, 28), UDim2.fromOffset(8, 4), 15, true)
+previewTitle.ZIndex = 51
+
+local closePreviewButton = makeButton(previewPanel, "X", UDim2.fromOffset(28, 24), UDim2.new(1, -36, 0, 5))
+closePreviewButton.ZIndex = 51
+
+local replayPreviewButton = makeButton(previewPanel, "Replay", UDim2.fromOffset(54, 24), UDim2.fromOffset(8, 34))
+replayPreviewButton.TextSize = 12
+replayPreviewButton.ZIndex = 51
+
+local autoRotatePreviewButton = makeButton(previewPanel, "Auto: OFF", UDim2.fromOffset(82, 24), UDim2.fromOffset(68, 34))
+autoRotatePreviewButton.TextSize = 12
+autoRotatePreviewButton.ZIndex = 51
+
+local resetPreviewViewButton = makeButton(previewPanel, "Reset View", UDim2.fromOffset(82, 24), UDim2.fromOffset(156, 34))
+resetPreviewViewButton.TextSize = 12
+resetPreviewViewButton.ZIndex = 51
+
+local previewViewport = make("ViewportFrame", {
+    Name = "PreviewViewport",
+    Parent = previewPanel,
+    Size = UDim2.fromOffset(276, 276),
+    Position = UDim2.fromOffset(20, 64),
+    BackgroundColor3 = Color3.fromRGB(6, 6, 6),
+    BorderSizePixel = 1,
+    BorderColor3 = COLORS.Border,
+    Ambient = Color3.fromRGB(185, 185, 185),
+    LightColor = Color3.fromRGB(255, 255, 255),
+    LightDirection = Vector3.new(-1, -1, -1),
+    ZIndex = 51,
+})
+
+local previewWorld = Instance.new("WorldModel")
+previewWorld.Name = "PreviewWorld"
+previewWorld.Parent = previewViewport
+
+local previewCamera = Instance.new("Camera")
+previewCamera.Name = "PreviewCamera"
+previewCamera.FieldOfView = 45
+previewCamera.Parent = previewViewport
+previewViewport.CurrentCamera = previewCamera
+
+local previewNameLabel = makeLabel(previewPanel, "No animation selected", UDim2.new(1, -16, 0, 18), UDim2.fromOffset(8, 346), 12, true)
+previewNameLabel.TextWrapped = false
+previewNameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+previewNameLabel.ZIndex = 51
+
+local previewIdLabel = makeLabel(previewPanel, "", UDim2.new(1, -16, 0, 18), UDim2.fromOffset(8, 366), 11, false)
+previewIdLabel.TextColor3 = COLORS.TextDim
+previewIdLabel.TextWrapped = false
+previewIdLabel.TextTruncate = Enum.TextTruncate.AtEnd
+previewIdLabel.ZIndex = 51
+
+local previewHintLabel = makeLabel(previewPanel, "Drag viewport to rotate. Auto works local-only. Private/unowned IDs may fail.", UDim2.new(1, -16, 0, 28), UDim2.fromOffset(8, 386), 11, false)
+previewHintLabel.TextColor3 = COLORS.Path
+previewHintLabel.ZIndex = 51
+
+local previewRig = nil
+local previewTrack = nil
+local previewAnimationObject = nil
+
+local function updatePreviewRotateButton()
+    if autoRotatePreviewButton then
+        autoRotatePreviewButton.Text = previewAutoRotate and "Auto: ON" or "Auto: OFF"
+    end
+end
+
+local function updatePreviewCamera()
+    local angle = previewCameraRotation
+    local offset = Vector3.new(math.sin(angle) * previewCameraDistance, 0, math.cos(angle) * previewCameraDistance)
+    previewCamera.CFrame = CFrame.new(previewCameraTarget + offset, previewCameraTarget)
+end
+
+local function setPreviewAutoRotate(enabled)
+    previewAutoRotate = enabled == true
+    updatePreviewRotateButton()
+end
+
+local function resetPreviewView()
+    previewCameraRotation = 0
+    updatePreviewCamera()
+end
+
+local function updateAboutCanvas()
+    -- TextBounds can be weird inside ScrollingFrames if the label starts tiny.
+    -- TextService gives us the real wrapped text height instead, because apparently
+    -- asking Roblox to show all text requires a negotiation ritual.
+    local scrollWidth = math.max(50, aboutScroll.AbsoluteSize.X)
+    local textWidth = math.max(50, scrollWidth - 28)
+    local minHeight = math.max(1, aboutScroll.AbsoluteSize.Y - 12)
+
+    local measuredSize = TextService:GetTextSize(
+        ABOUT_TEXT,
+        aboutTextLabel.TextSize,
+        aboutTextLabel.Font,
+        Vector2.new(textWidth, 100000)
+    )
+
+    local finalHeight = math.max(minHeight, measuredSize.Y + 24)
+
+    aboutTextLabel.Size = UDim2.new(0, textWidth, 0, finalHeight)
+    aboutScroll.CanvasSize = UDim2.fromOffset(0, finalHeight + 12)
+end
+
+aboutTextLabel:GetPropertyChangedSignal("Text"):Connect(updateAboutCanvas)
+aboutScroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(updateAboutCanvas)
+aboutPanel:GetPropertyChangedSignal("Visible"):Connect(function()
+    if aboutPanel.Visible then
+        task.defer(updateAboutCanvas)
+        task.delay(0.05, updateAboutCanvas)
+        task.delay(0.15, updateAboutCanvas)
+    end
+end)
+
+local function updateCanvas()
+    list.CanvasSize = UDim2.fromOffset(0, layout.AbsoluteContentSize.Y + 14)
+end
+layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(updateCanvas)
+
+local function updateExportCanvas()
+    local minHeight = exportScroll.AbsoluteSize.Y - 8
+    local neededHeight = exportText.TextBounds.Y + 12
+    exportText.Size = UDim2.new(1, -8, 0, math.max(minHeight, neededHeight))
+    exportScroll.CanvasSize = UDim2.fromOffset(0, exportText.AbsoluteSize.Y + 8)
+end
+exportText:GetPropertyChangedSignal("TextBounds"):Connect(updateExportCanvas)
+
+local function clearListRows()
+    for _, child in ipairs(list:GetChildren()) do
+        if child:IsA("GuiObject") then
+            child:Destroy()
+        end
+    end
+end
+
+local function entryMatchesSearch(entry, search)
+    search = lower(search)
+    if search == "" then
+        return true
+    end
+
+    local blob = table.concat({
+        entry.targetName or "",
+        entry.targetPath or "",
+        entry.animationName or "",
+        entry.trackName or "",
+        entry.animationId or "",
+        entry.numericId or "",
+        entry.priority or "",
+        entry.isRobloxDefault and "roblox-default" or "custom-animation",
+    }, " ")
+
+    return string.find(lower(blob), search, 1, true) ~= nil
+end
+
+
+local function entryPassesSettings(entry)
+    if not showDefaultRobloxAnimations and entry.isRobloxDefault then
+        return false
+    end
+
+    if priorityFilter ~= "All" and (entry.priority or "") ~= priorityFilter then
+        return false
+    end
+
+    return true
+end
+
+local function getEntryKey(entry)
+    return table.concat({
+        tostring(entry.timeText or ""),
+        tostring(entry.targetPath or ""),
+        tostring(entry.animationId or ""),
+        tostring(entry.trackName or ""),
+    }, "|")
+end
+
+local function getLocalAnimateScript()
+    local character = localPlayer.Character
+    if not character then
+        return nil
+    end
+
+    return character:FindFirstChild("Animate")
+end
+
+local function normalizeAnimationId(animationId)
+    local id = tostring(animationId or "")
+    local numericId = numberFromAssetId(id)
+
+    if numericId ~= "" then
+        return "rbxassetid://" .. numericId
+    end
+
+    return id
+end
+
+local function collectAnimateSlotAnimations(slotName)
+    local animateScript = getLocalAnimateScript()
+    if not animateScript then
+        return {}
+    end
+
+    local folderNames = ANIMATE_SLOT_FOLDERS[slotName]
+    if not folderNames then
+        return {}
+    end
+
+    local wanted = {}
+    for _, folderName in ipairs(folderNames) do
+        wanted[lower(folderName)] = true
+    end
+
+    local containers = {}
+
+    for _, child in ipairs(animateScript:GetChildren()) do
+        if wanted[lower(child.Name)] then
+            table.insert(containers, child)
+        end
+    end
+
+    local animations = {}
+
+    for _, container in ipairs(containers) do
+        for _, descendant in ipairs(container:GetDescendants()) do
+            if descendant:IsA("Animation") then
+                table.insert(animations, descendant)
+            end
+        end
+    end
+
+    -- Fallback for custom Animate scripts that do not use the classic folder layout.
+    if #animations == 0 then
+        for _, descendant in ipairs(animateScript:GetDescendants()) do
+            if descendant:IsA("Animation") then
+                local parentName = descendant.Parent and lower(descendant.Parent.Name) or ""
+                local animName = lower(descendant.Name)
+
+                for folderName in pairs(wanted) do
+                    if string.find(parentName, folderName, 1, true) or string.find(animName, folderName, 1, true) then
+                        table.insert(animations, descendant)
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    return animations
+end
+
+local function refreshLocalAnimateScript()
+    local character = localPlayer.Character
+    if not character then
+        return
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local animateScript = getLocalAnimateScript()
+
+    if humanoid then
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if animator then
+            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                local priority = priorityName(track.Priority)
+                if priority == "Core" or priority == "Idle" or priority == "Movement" then
+                    pcall(function()
+                        track:Stop(0.05)
+                    end)
+                end
+            end
+        end
+    end
+
+    if animateScript and animateScript:IsA("LocalScript") then
+        animateScript.Disabled = true
+        task.wait()
+        animateScript.Disabled = false
+    end
+end
+
+local function applyAnimationAs(slotName, animationId)
+    local normalizedId = normalizeAnimationId(animationId)
+
+    if normalizedId == "" or normalizedId == "UnknownId" then
+        warn("[AnimationInspector] Cannot preview an unknown animation ID.")
+        return false
+    end
+
+    local animations = collectAnimateSlotAnimations(slotName)
+    if #animations == 0 then
+        warn("[AnimationInspector] Could not find Animate slot: " .. tostring(slotName))
+        return false
+    end
+
+    for _, animationObject in ipairs(animations) do
+        if not originalAnimateAnimationIds[animationObject] then
+            originalAnimateAnimationIds[animationObject] = animationObject.AnimationId
+        end
+
+        animationObject.AnimationId = normalizedId
+    end
+
+    task.spawn(refreshLocalAnimateScript)
+    return true
+end
+
+local function resetAnimationPreview()
+    for animationObject, originalId in pairs(originalAnimateAnimationIds) do
+        if animationObject and animationObject.Parent then
+            animationObject.AnimationId = originalId
+        end
+    end
+
+    table.clear(originalAnimateAnimationIds)
+    task.spawn(refreshLocalAnimateScript)
+end
+
+local function clearViewportPreview()
+    if previewTrack then
+        pcall(function()
+            previewTrack:Stop(0)
+        end)
+        previewTrack = nil
+    end
+
+    if previewAnimationObject then
+        previewAnimationObject:Destroy()
+        previewAnimationObject = nil
+    end
+
+    if previewRig then
+        previewRig:Destroy()
+        previewRig = nil
+    end
+
+    for _, child in ipairs(previewWorld:GetChildren()) do
+        child:Destroy()
+    end
+end
+
+local function getPreviewSourceModel(entry)
+    if entry and entry.targetModel and entry.targetModel.Parent and entry.targetModel:FindFirstChildOfClass("Humanoid") then
+        return entry.targetModel
+    end
+
+    if localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid") then
+        return localPlayer.Character
+    end
+
+    for _, data in pairs(watchedAnimators) do
+        if data and data.model and data.model.Parent and data.model:FindFirstChildOfClass("Humanoid") then
+            return data.model
+        end
+    end
+
+    return nil
+end
+
+local function prepPreviewRig(model)
+    if not model then
+        return nil
+    end
+
+    local oldArchivable = model.Archivable
+    model.Archivable = true
+
+    local ok, clone = pcall(function()
+        return model:Clone()
+    end)
+
+    model.Archivable = oldArchivable
+
+    if not ok or not clone then
+        return nil
+    end
+
+    clone.Name = "PreviewRig"
+
+    for _, descendant in ipairs(clone:GetDescendants()) do
+        if descendant:IsA("Script") or descendant:IsA("LocalScript") then
+            descendant:Destroy()
+        elseif descendant:IsA("BasePart") then
+            descendant.CanCollide = false
+            descendant.CanTouch = false
+            descendant.CanQuery = false
+            descendant.Anchored = false
+        end
+    end
+
+    local root = clone:FindFirstChild("HumanoidRootPart") or clone.PrimaryPart
+    if root and root:IsA("BasePart") then
+        root.Anchored = true
+    end
+
+    local humanoid = clone:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        humanoid.BreakJointsOnDeath = false
+
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if not animator then
+            animator = Instance.new("Animator")
+            animator.Parent = humanoid
+        end
+    end
+
+    clone.Parent = previewWorld
+
+    pcall(function()
+        clone:PivotTo(CFrame.new(0, 0, 0))
+        local boxCf, boxSize = clone:GetBoundingBox()
+        local desiredCenter = Vector3.new(0, boxSize.Y * 0.5, 0)
+        local delta = desiredCenter - boxCf.Position
+        clone:PivotTo(clone:GetPivot() + delta)
+    end)
+
+    return clone
+end
+
+local function positionPreviewCamera(model)
+    if not model then
+        return
+    end
+
+    local ok, boxCf, size = pcall(function()
+        local cf, boxSize = model:GetBoundingBox()
+        return cf, boxSize
+    end)
+
+    if ok and boxCf and size then
+        previewCameraTarget = boxCf.Position
+
+        local fov = math.rad(previewCamera.FieldOfView)
+        local halfFovTan = math.tan(fov * 0.5)
+        local verticalDistance = (math.max(size.Y, 4) * 0.5) / halfFovTan
+        local horizontalDistance = (math.max(size.X, size.Z, 3) * 0.5) / halfFovTan
+
+        -- Extra padding keeps R6/R15 feet, heads, and wide action poses inside the square.
+        previewCameraDistance = math.max(7, verticalDistance, horizontalDistance) * 1.32
+    else
+        previewCameraTarget = Vector3.new(0, 2.5, 0)
+        previewCameraDistance = 8
+    end
+
+    updatePreviewCamera()
+end
+
+local function playViewportPreview(entry)
+    clearViewportPreview()
+
+    if not entry then
+        previewNameLabel.Text = "No animation selected"
+        previewIdLabel.Text = ""
+        return false
+    end
+
+    local normalizedId = normalizeAnimationId(entry.animationId)
+    if normalizedId == "" or normalizedId == "UnknownId" then
+        previewNameLabel.Text = "Cannot preview unknown animation ID"
+        previewIdLabel.Text = tostring(entry.animationId or "")
+        return false
+    end
+
+    local sourceModel = getPreviewSourceModel(entry)
+    if not sourceModel then
+        previewNameLabel.Text = "No rig found for preview"
+        previewIdLabel.Text = normalizedId
+        return false
+    end
+
+    previewRig = prepPreviewRig(sourceModel)
+    if not previewRig then
+        previewNameLabel.Text = "Could not clone preview rig"
+        previewIdLabel.Text = normalizedId
+        return false
+    end
+
+    previewCameraRotation = 0
+    positionPreviewCamera(previewRig)
+
+    local humanoid = previewRig:FindFirstChildOfClass("Humanoid")
+    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+
+    if not animator then
+        previewNameLabel.Text = "Preview rig has no Animator"
+        previewIdLabel.Text = normalizedId
+        return false
+    end
+
+    previewAnimationObject = Instance.new("Animation")
+    previewAnimationObject.Name = "PreviewAnimation"
+    previewAnimationObject.AnimationId = normalizedId
+
+    local ok, trackOrError = pcall(function()
+        return animator:LoadAnimation(previewAnimationObject)
+    end)
+
+    if not ok or not trackOrError then
+        previewNameLabel.Text = "Could not load animation"
+        previewIdLabel.Text = normalizedId
+        warn("[AnimationInspector] Viewport preview failed:", trackOrError)
+        return false
+    end
+
+    previewTrack = trackOrError
+    previewTrack.Looped = true
+
+    pcall(function()
+        previewTrack:Play(0.05, 1, 1)
+    end)
+
+    previewNameLabel.Text = (entry.animationName or entry.trackName or "Animation")
+    previewIdLabel.Text = normalizedId
+    return true
+end
+
+local function openViewportPreview(entry)
+    previewEntry = entry
+    useAsDropdownKey = nil
+    exportPanel.Visible = false
+    settingsPanel.Visible = false
+    aboutPanel.Visible = false
+    priorityDropdown.Visible = false
+    previewPanel.Visible = true
+    playViewportPreview(entry)
+    redraw()
+end
+
+local function makeAnimationRow(entry, order)
+    local entryKey = getEntryKey(entry)
+    local dropdownOpen = useAsDropdownKey == entryKey
+    local rowHeight = dropdownOpen and 248 or 104
+
+    local row = make("Frame", {
+        Parent = list,
+        Size = UDim2.new(1, -6, 0, rowHeight),
+        BackgroundColor3 = COLORS.Panel,
+        BorderSizePixel = 1,
+        BorderColor3 = COLORS.Border,
+        LayoutOrder = order,
+    })
+
+    local titleText = string.format("[%s] %s | %s", entry.timeText or "--:--:--", entry.targetName or "Unknown", entry.animationName or entry.trackName or "Animation")
+    local title = makeLabel(row, titleText, UDim2.new(1, -72, 0, 20), UDim2.fromOffset(6, 4), 14, true)
+    title.TextWrapped = false
+    title.TextTruncate = Enum.TextTruncate.AtEnd
+
+    local previewButton = makeButton(row, "▶", UDim2.fromOffset(24, 20), UDim2.new(1, -60, 0, 4))
+    previewButton.TextSize = 12
+    previewButton.MouseButton1Click:Connect(function()
+        openViewportPreview(entry)
+    end)
+
+    local useButton = makeButton(row, dropdownOpen and "▲" or "▼", UDim2.fromOffset(24, 20), UDim2.new(1, -32, 0, 4))
+    useButton.TextSize = 13
+    useButton.MouseButton1Click:Connect(function()
+        if useAsDropdownKey == entryKey then
+            useAsDropdownKey = nil
+        else
+            useAsDropdownKey = entryKey
+        end
+        redraw()
+    end)
+
+    local detailText = string.format("Track: %s | Priority: %s | Looped: %s | Length: %s | Speed: %s | Time: %s | Weight: %s",
+        entry.trackName or "?",
+        entry.priority or "?",
+        entry.looped or "?",
+        entry.length or "?",
+        entry.speed or "?",
+        entry.timePosition or "?",
+        entry.weight or "?"
+    )
+    local details = makeLabel(row, detailText, UDim2.new(1, -72, 0, 16), UDim2.fromOffset(6, 25), 12, false)
+    details.TextColor3 = COLORS.TextDim
+    details.TextWrapped = false
+    details.TextTruncate = Enum.TextTruncate.AtEnd
+
+    makeLabel(row, "Full ID:", UDim2.fromOffset(52, 18), UDim2.fromOffset(6, 46), 12, true)
+    makeCopyBox(row, entry.animationId or "", UDim2.new(1, -100, 0, 20), UDim2.fromOffset(58, 45))
+
+    makeLabel(row, "Numeric:", UDim2.fromOffset(52, 18), UDim2.fromOffset(6, 69), 12, true)
+    makeCopyBox(row, entry.numericId or "", UDim2.fromOffset(140, 20), UDim2.fromOffset(58, 68))
+
+    local pathLabel = makeLabel(row, "Path: " .. (entry.targetPath or ""), UDim2.new(1, -242, 0, 18), UDim2.fromOffset(204, 69), 11, false)
+    pathLabel.TextColor3 = COLORS.Path
+    pathLabel.TextWrapped = false
+    pathLabel.TextTruncate = Enum.TextTruncate.AtEnd
+
+    if dropdownOpen then
+        local usePanel = make("Frame", {
+            Parent = row,
+            Size = UDim2.new(1, -12, 0, 134),
+            Position = UDim2.fromOffset(6, 104),
+            BackgroundColor3 = COLORS.PanelDark,
+            BorderSizePixel = 1,
+            BorderColor3 = COLORS.Border,
+            ZIndex = 10,
+        })
+
+        local useTitle = makeLabel(usePanel, "Use as local preview:", UDim2.new(1, -12, 0, 22), UDim2.fromOffset(6, 4), 12, true)
+        useTitle.TextColor3 = COLORS.TextDim
+        useTitle.ZIndex = 11
+
+        for index, slotName in ipairs(USE_AS_OPTIONS) do
+            local column = (index - 1) % 3
+            local rowIndex = math.floor((index - 1) / 3)
+            local slotButton = makeButton(
+                usePanel,
+                "Use as " .. slotName,
+                UDim2.fromOffset(126, 22),
+                UDim2.fromOffset(6 + (column * 136), 30 + (rowIndex * 26))
+            )
+            slotButton.TextSize = 12
+            slotButton.ZIndex = 11
+            slotButton.MouseButton1Click:Connect(function()
+                applyAnimationAs(slotName, entry.animationId)
+                useAsDropdownKey = nil
+                redraw()
+            end)
+        end
+
+        local resetButton = makeButton(usePanel, "Reset Preview", UDim2.fromOffset(126, 22), UDim2.fromOffset(278, 108))
+        resetButton.TextSize = 12
+        resetButton.ZIndex = 11
+        resetButton.MouseButton1Click:Connect(function()
+            resetAnimationPreview()
+            useAsDropdownKey = nil
+            redraw()
+        end)
+    end
+
+    return row
+end
+
+local function updateTabButtonColors()
+    historyTabButton.BackgroundColor3 = currentTab == "History" and COLORS.ButtonActive or COLORS.Button
+    currentTabButton.BackgroundColor3 = currentTab == "Current" and COLORS.ButtonActive or COLORS.Button
+end
+
+local function drawHistory()
+    if currentTab ~= "History" then
+        return
+    end
+
+    clearListRows()
+    updateTabButtonColors()
+
+    local search = searchBox.Text
+    local shown = 0
+    local totalMatches = 0
+
+    for _, entry in ipairs(history) do
+        if entryPassesSettings(entry) and entryMatchesSearch(entry, search) then
+            totalMatches += 1
+
+            if shown < MAX_VISIBLE_HISTORY_ROWS then
+                shown += 1
+                makeAnimationRow(entry, shown)
+            end
+        end
+    end
+
+    if shown == 0 then
+        makeLabel(list, "No history yet. Play an animation and let the script log it.", UDim2.new(1, -12, 0, 34), UDim2.fromOffset(6, 0), 14, false).LayoutOrder = 1
+    elseif totalMatches > shown then
+        local note = makeLabel(
+            list,
+            "Showing " .. shown .. " of " .. totalMatches .. " matches. Use Search/Settings to narrow it down instead of making the UI suffer.",
+            UDim2.new(1, -12, 0, 30),
+            UDim2.fromOffset(6, 0),
+            12,
+            false
+        )
+        note.TextColor3 = COLORS.TextDim
+        note.LayoutOrder = shown + 1
+    end
+
+    historyDirty = false
+    updateCanvas()
+end
+
+local function getCurrentEntries()
+    local entries = {}
+
+    for animator, data in pairs(watchedAnimators) do
+        if animator and animator.Parent and data and data.model and isModelAllowed(data.model) then
+            local ok, tracks = pcall(function()
+                return animator:GetPlayingAnimationTracks()
+            end)
+
+            if ok and tracks then
+                for _, track in ipairs(tracks) do
+                    local info = safeTrackInfo(track)
+                    table.insert(entries, {
+                        timeText = "NOW",
+                        targetName = data.model.Name,
+                        targetPath = data.model:GetFullName(),
+                        targetModel = data.model,
+                        animationName = info.animationName,
+                        animationId = info.animationId,
+                        numericId = info.numericId,
+                        isRobloxDefault = info.isRobloxDefault,
+                        trackName = info.trackName,
+                        priority = info.priority,
+                        looped = info.looped,
+                        length = info.length,
+                        speed = info.speed,
+                        timePosition = info.timePosition,
+                        weight = info.weight,
+                    })
+                end
+            end
+        end
+    end
+
+    table.sort(entries, function(a, b)
+        local at = (a.targetName or "") .. (a.animationName or "") .. (a.trackName or "")
+        local bt = (b.targetName or "") .. (b.animationName or "") .. (b.trackName or "")
+        return at < bt
+    end)
+
+    return entries
+end
+
+local function drawCurrent()
+    if currentTab ~= "Current" then
+        return
+    end
+
+    clearListRows()
+    updateTabButtonColors()
+
+    local entries = getCurrentEntries()
+    local search = searchBox.Text
+    local shown = 0
+    local totalMatches = 0
+
+    for _, entry in ipairs(entries) do
+        if entryPassesSettings(entry) and entryMatchesSearch(entry, search) then
+            totalMatches += 1
+
+            if shown < MAX_VISIBLE_CURRENT_ROWS then
+                shown += 1
+                makeAnimationRow(entry, shown)
+            end
+        end
+    end
+
+    if shown == 0 then
+        makeLabel(list, "No currently playing animations found. Peaceful. Slightly suspicious.", UDim2.new(1, -12, 0, 34), UDim2.fromOffset(6, 0), 14, false).LayoutOrder = 1
+    elseif totalMatches > shown then
+        local note = makeLabel(
+            list,
+            "Showing " .. shown .. " of " .. totalMatches .. " current matches. Filters exist for a reason, tragically.",
+            UDim2.new(1, -12, 0, 30),
+            UDim2.fromOffset(6, 0),
+            12,
+            false
+        )
+        note.TextColor3 = COLORS.TextDim
+        note.LayoutOrder = shown + 1
+    end
+
+    currentDirty = false
+    updateCanvas()
+end
+
+redraw = function()
+    historyDirty = false
+    currentDirty = false
+
+    if currentTab == "History" then
+        drawHistory()
+    else
+        drawCurrent()
+    end
+end
+
+local function countWatchedAnimators()
+    local count = 0
+    for animator, data in pairs(watchedAnimators) do
+        if animator and animator.Parent and data and data.connection then
+            count += 1
+        end
+    end
+    return count
+end
+
+local function updateStatus()
+    statusLabel.Text = tostring(countWatchedAnimators()) .. " watched"
+    watchButton.Text = "Watch: " .. watchModes[watchModeIndex]
+    pauseButton.Text = paused and "Resume" or "Pause"
+    statusDirty = false
+end
+
+local function disconnectAnimator(animator)
+    local data = watchedAnimators[animator]
+    if data and data.connection then
+        data.connection:Disconnect()
+    end
+    watchedAnimators[animator] = nil
+    statusDirty = true
+end
+
+local function clearWatchedAnimators()
+    for animator in pairs(watchedAnimators) do
+        disconnectAnimator(animator)
+    end
+end
+
+local function addHistoryEntry(animator, track)
+    if paused then
+        return
+    end
+
+    local model = getModelFromAnimator(animator)
+    if not isModelAllowed(model) then
+        return
+    end
+
+    local info = safeTrackInfo(track)
+    local now = os.clock()
+    local duplicateKey = table.concat({ model:GetFullName(), info.animationId, info.trackName }, "|")
+    local lastTime = lastPlayedByKey[duplicateKey]
+
+    if lastTime and now - lastTime < DUPLICATE_WINDOW then
+        lastPlayedByKey[duplicateKey] = now
+        return
+    end
+
+    lastPlayedByKey[duplicateKey] = now
+
+    table.insert(history, 1, {
+        timeText = os.date("%H:%M:%S"),
+        targetName = model.Name,
+        targetPath = model:GetFullName(),
+        targetModel = model,
+        animationName = info.animationName,
+        animationId = info.animationId,
+        numericId = info.numericId,
+        isRobloxDefault = info.isRobloxDefault,
+        trackName = info.trackName,
+        priority = info.priority,
+        looped = info.looped,
+        length = info.length,
+        speed = info.speed,
+        timePosition = info.timePosition,
+        weight = info.weight,
+    })
+
+    while #history > MAX_HISTORY do
+        table.remove(history)
+    end
+
+    historyDirty = true
+end
+
+local function connectAnimator(animator)
+    if not animator or not animator:IsA("Animator") then
+        return
+    end
+    if watchedAnimators[animator] then
+        return
+    end
+
+    local model = getModelFromAnimator(animator)
+    if not isModelAllowed(model) then
+        return
+    end
+
+    watchedAnimators[animator] = {
+        model = model,
+        connection = animator.AnimationPlayed:Connect(function(track)
+            addHistoryEntry(animator, track)
+        end),
+    }
+
+    statusDirty = true
+end
+
+local function rescanAnimators(fullScan)
+    -- Cheap cleanup: remove animators that disappeared or no longer match filters.
+    for animator, data in pairs(watchedAnimators) do
+        if not animator or not animator.Parent or not data or not data.model or not isModelAllowed(data.model) then
+            disconnectAnimator(animator)
+        end
+    end
+
+    -- Full workspace scans are expensive, so only do them when needed.
+    -- New Animators are usually caught by Workspace.DescendantAdded below.
+    if fullScan ~= false then
+        for _, descendant in ipairs(Workspace:GetDescendants()) do
+            if descendant:IsA("Animator") then
+                connectAnimator(descendant)
+            end
+        end
+    end
+
+    statusDirty = true
+
+    if currentTab == "Current" then
+        currentDirty = true
+    end
+end
+
+local function buildExportText()
+    local lines = {}
+    local seen = {}
+
+    table.insert(lines, "Animation Inspector V2 Export")
+    table.insert(lines, "Generated: " .. os.date("%Y-%m-%d %H:%M:%S"))
+    table.insert(lines, "")
+    table.insert(lines, "Unique animation IDs:")
+
+    for i = #history, 1, -1 do
+        local entry = history[i]
+        local id = entry.animationId or ""
+        if entryPassesSettings(entry) and id ~= "" and id ~= "UnknownId" and not seen[id] then
+            seen[id] = true
+            table.insert(lines, "- " .. id)
+        end
+    end
+
+    table.insert(lines, "")
+    table.insert(lines, "Detailed history, newest first:")
+    table.insert(lines, "")
+
+    for _, entry in ipairs(history) do
+        if entryPassesSettings(entry) then
+            table.insert(lines, string.format("[%s] %s", entry.timeText or "--:--:--", entry.targetName or "Unknown"))
+        table.insert(lines, "  Anim: " .. (entry.animationName or "Unknown"))
+        table.insert(lines, "  Track: " .. (entry.trackName or "?"))
+        table.insert(lines, "  ID: " .. (entry.animationId or "?"))
+        table.insert(lines, string.format("  Priority: %s | Looped: %s | Length: %s | Speed: %s",
+            entry.priority or "?",
+            entry.looped or "?",
+            entry.length or "?",
+            entry.speed or "?"
+        ))
+            table.insert(lines, "")
+        end
+    end
+
+    return table.concat(lines, "\n")
+end
+
+autoRotatePreviewButton.MouseButton1Click:Connect(function()
+    setPreviewAutoRotate(not previewAutoRotate)
+end)
+
+resetPreviewViewButton.MouseButton1Click:Connect(function()
+    setPreviewAutoRotate(false)
+    resetPreviewView()
+end)
+
+previewViewport.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        previewManualDragging = true
+        previewDragStartX = input.Position.X
+        previewDragStartRotation = previewCameraRotation
+        setPreviewAutoRotate(false)
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                previewManualDragging = false
+            end
+        end)
+    end
+end)
+
+replayPreviewButton.MouseButton1Click:Connect(function()
+    if previewEntry then
+        playViewportPreview(previewEntry)
+    end
+end)
+
+closePreviewButton.MouseButton1Click:Connect(function()
+    previewPanel.Visible = false
+    previewEntry = nil
+    setPreviewAutoRotate(false)
+    clearViewportPreview()
+end)
+
+historyTabButton.MouseButton1Click:Connect(function()
+    useAsDropdownKey = nil
+    currentTab = "History"
+    redraw()
+end)
+
+currentTabButton.MouseButton1Click:Connect(function()
+    useAsDropdownKey = nil
+    currentTab = "Current"
+    redraw()
+end)
+
+pauseButton.MouseButton1Click:Connect(function()
+    paused = not paused
+    updateStatus()
+end)
+
+clearButton.MouseButton1Click:Connect(function()
+    table.clear(history)
+    table.clear(lastPlayedByKey)
+    useAsDropdownKey = nil
+    previewEntry = nil
+    previewPanel.Visible = false
+    setPreviewAutoRotate(false)
+    clearViewportPreview()
+    redraw()
+end)
+
+exportButton.MouseButton1Click:Connect(function()
+    useAsDropdownKey = nil
+    exportText.Text = buildExportText()
+    exportPanel.Visible = true
+    previewPanel.Visible = false
+    settingsPanel.Visible = false
+    aboutPanel.Visible = false
+    priorityDropdown.Visible = false
+    task.defer(updateExportCanvas)
+end)
+
+closeExportButton.MouseButton1Click:Connect(function()
+    exportPanel.Visible = false
+end)
+
+settingsButton.MouseButton1Click:Connect(function()
+    useAsDropdownKey = nil
+    settingsPanel.Visible = not settingsPanel.Visible
+    if settingsPanel.Visible then
+        exportPanel.Visible = false
+        previewPanel.Visible = false
+        aboutPanel.Visible = false
+        priorityDropdown.Visible = false
+    end
+end)
+
+aboutButton.MouseButton1Click:Connect(function()
+    useAsDropdownKey = nil
+    aboutPanel.Visible = not aboutPanel.Visible
+    if aboutPanel.Visible then
+        exportPanel.Visible = false
+        previewPanel.Visible = false
+        settingsPanel.Visible = false
+        priorityDropdown.Visible = false
+        task.defer(updateAboutCanvas)
+    end
+end)
+
+closeAboutButton.MouseButton1Click:Connect(function()
+    aboutPanel.Visible = false
+end)
+
+closeSettingsButton.MouseButton1Click:Connect(function()
+    settingsPanel.Visible = false
+    priorityDropdown.Visible = false
+end)
+
+defaultAnimToggleButton.MouseButton1Click:Connect(function()
+    showDefaultRobloxAnimations = not showDefaultRobloxAnimations
+    updateSettingsControls()
+    redraw()
+end)
+
+priorityDropdownButton.MouseButton1Click:Connect(function()
+    priorityDropdown.Visible = not priorityDropdown.Visible
+end)
+
+watchButton.MouseButton1Click:Connect(function()
+    useAsDropdownKey = nil
+    watchModeIndex += 1
+    if watchModeIndex > #watchModes then
+        watchModeIndex = 1
+    end
+    clearWatchedAnimators()
+    rescanAnimators(true)
+    redraw()
+end)
+
+rescanButton.MouseButton1Click:Connect(function()
+    useAsDropdownKey = nil
+    rescanAnimators(true)
+    redraw()
+end)
+
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    redraw()
+end)
+
+tagBox:GetPropertyChangedSignal("Text"):Connect(function()
+    _G.AnimationInspectorV2_TagFilterText = tagBox.Text
+    clearWatchedAnimators()
+    rescanAnimators(true)
+    redraw()
+end)
+
+local dragging = false
+local dragStart
+local startPos
+
+titleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = main.Position
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not dragging then
+        return
+    end
+    if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+
+    local delta = input.Position - dragStart
+    main.Position = UDim2.new(
+        startPos.X.Scale,
+        startPos.X.Offset + delta.X,
+        startPos.Y.Scale,
+        startPos.Y.Offset + delta.Y
+    )
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not previewManualDragging then
+        return
+    end
+    if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+
+    local deltaX = input.Position.X - previewDragStartX
+    previewCameraRotation = previewDragStartRotation + math.rad(deltaX * 0.55)
+    updatePreviewCamera()
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then
+        return
+    end
+
+    if UserInputService:GetFocusedTextBox() then
+        return
+    end
+
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        main.Visible = not main.Visible
+    end
+end)
+
+Workspace.DescendantAdded:Connect(function(descendant)
+    if descendant:IsA("Animator") then
+        task.defer(function()
+            connectAnimator(descendant)
+            statusDirty = true
+            currentDirty = true
+        end)
+    end
+end)
+
+localPlayer.CharacterAdded:Connect(function()
+    previewEntry = nil
+    previewPanel.Visible = false
+    setPreviewAutoRotate(false)
+    clearViewportPreview()
+    task.wait(0.25)
+    clearWatchedAnimators()
+    rescanAnimators(true)
+    redraw()
+end)
+
+Players.PlayerAdded:Connect(function(plr)
+    plr.CharacterAdded:Connect(function()
+        task.wait(0.25)
+        rescanAnimators(true)
+    end)
+end)
+
+for _, plr in ipairs(Players:GetPlayers()) do
+    plr.CharacterAdded:Connect(function()
+        task.wait(0.25)
+        rescanAnimators(true)
+    end)
+end
+
+RunService.Heartbeat:Connect(function(deltaTime)
+    local now = os.clock()
+
+    if now - lastCleanupRefresh >= CLEANUP_REFRESH_RATE then
+        lastCleanupRefresh = now
+        -- Cleanup only. Do not full-scan Workspace every few frames, unless lag is the goal.
+        rescanAnimators(false)
+    end
+
+    if statusDirty and now - lastStatusRefresh >= STATUS_REFRESH_RATE then
+        lastStatusRefresh = now
+        updateStatus()
+    end
+
+    if main.Visible and currentTab == "History" and historyDirty and now - lastHistoryRedraw >= HISTORY_REDRAW_RATE then
+        lastHistoryRedraw = now
+        drawHistory()
+    end
+
+    if main.Visible and currentTab == "Current" and now - lastCurrentRefresh >= CURRENT_REFRESH_RATE then
+        lastCurrentRefresh = now
+        if currentDirty or true then
+            drawCurrent()
+        end
+    end
+
+    if previewAutoRotate and previewPanel.Visible and previewRig then
+        previewCameraRotation += deltaTime * 0.75
+        updatePreviewCamera()
+    end
+end)
+
+_G.AnimationInspectorV2_TagFilterText = ""
+updateTabButtonColors()
+updateSettingsControls()
+updatePreviewRotateButton()
+rescanAnimators(true)
+drawHistory()
+updateStatus()
